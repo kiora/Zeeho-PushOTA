@@ -1,0 +1,51 @@
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+import java.util.zip.ZipFile
+
+final Set<String> startupClasses = [
+    'Landroidx/appcompat/widget/ResourceManagerInternal;',
+    'Landroidx/appcompat/widget/AppCompatDrawableManager;',
+    'Landroidx/appcompat/app/AppCompatActivity;',
+    'Landroidx/activity/ComponentActivity;',
+    'Lcom/google/android/material/button/MaterialButton;',
+    'Lcom/sillage/zeeho/dashboardota/DashboardOtaActivity;',
+    'Lcom/sillage/zeeho/dashboardota/DashboardOtaService;'
+] as Set
+
+['Debug','Release'].each { variant ->
+    def audit = tasks.register('verifyStartup' + variant + 'Apk') {
+        def apkDir = layout.buildDirectory.dir('outputs/apk/' + variant.toLowerCase(java.util.Locale.ROOT))
+        doLast {
+            def apks = fileTree(apkDir.get().asFile).matching { include '*.apk' }.files
+            if (apks.size() != 1) throw new GradleException('Expected one APK. Run a clean build.')
+            ZipFile zip = new ZipFile(apks.first())
+            Set<String> remaining = new LinkedHashSet<>(startupClasses)
+            try {
+                java.util.Collections.list(zip.entries()).findAll { it.name ==~ /classes(?:[0-9]+)?\.dex/ }.each { entry ->
+                    byte[] raw = zip.getInputStream(entry).withCloseable { it.bytes }
+                    if (raw.length < 112 || new String(raw,0,4,StandardCharsets.US_ASCII) != "dex\n")
+                        throw new GradleException('Invalid DEX: ' + entry.name)
+                    ByteBuffer dex = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+                    int strings=dex.getInt(60), types=dex.getInt(68)
+                    int count=dex.getInt(96), classes=dex.getInt(100)
+                    if (count < 0 || classes < 0 || classes + 32L*count > raw.length)
+                        throw new GradleException('Invalid DEX class table: ' + entry.name)
+                    for (int i=0; i<count; i++) {
+                        int type=dex.getInt(classes+32*i)
+                        int str=dex.getInt(types+4*type)
+                        int pos=dex.getInt(strings+4*str)
+                        for (int n=0; n<5; n++) { if ((raw[pos++] & 128)==0) break }
+                        int end=pos
+                        while (end<raw.length && raw[end]!=0) end++
+                        if (end==raw.length) throw new GradleException('Invalid DEX class name: ' + entry.name)
+                        remaining.remove(new String(raw,pos,end-pos,StandardCharsets.UTF_8))
+                    }
+                }
+            } finally { zip.close() }
+            if (!remaining.isEmpty()) throw new GradleException('APK missing startup class definitions: ' + remaining.join(', '))
+            logger.lifecycle('Startup class audit passed: ' + apks.first().name)
+        }
+    }
+    tasks.matching { it.name == 'assemble' + variant }.configureEach { finalizedBy(audit) }
+}

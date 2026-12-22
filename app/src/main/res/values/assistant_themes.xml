@@ -1,0 +1,72 @@
+<resources>
+  <style name="AssistantLight" parent="Theme.Material3.Light.NoActionBar">
+    <item name="colorPrimary">#5267E8</item>
+    <item name="colorOnPrimary">#FFFFFF</item>
+    <item name="colorPrimaryContainer">#E9EDFF</item>
+    <item name="colorOnPrimaryContainer">#283874</item>
+    <item name="colorSecondary">#5267E8</item>
+    <item name="colorOnSecondary">#FFFFFF</item>
+    <item name="colorSecondaryContainer">#E9EDFF</item>
+    <item name="colorOnSecondaryContainer">#283874</item>
+    <item name="colorTertiary">#93630C</item>
+    <item name="colorSurface">#F5F6FA</item>
+    <item name="colorSurfaceContainer">#FFFFFF</item>
+    <item name="colorSurfaceContainerLow">#FFFFFF</item>
+    <item name="colorSurfaceContainerHigh">#EDF0F7</item>
+    <item name="colorSurfaceVariant">#EDF0F7</item>
+    <item name="colorOnSurface">#202638</item>
+    <item name="colorOnSurfaceVariant">#70788B</item>
+    <item name="colorOutline">#DDE2ED</item>
+    <item name="android:colorBackground">#F5F6FA</item>
+    <item name="android:windowBackground">#F5F6FA</item>
+    <item name="android:textColorPrimary">#202638</item>
+    <item name="android:textColorSecondary">#70788B</item>
+    <item name="android:statusBarColor">#F5F6FA</item>
+    <item name="android:navigationBarColor">#F5F6FA</item>
+    <item name="android:windowLightStatusBar">true</item>
+    <item name="android:windowLightNavigationBar">true</item>
+    <item name="materialButtonStyle">@style/AssistantButton</item>
+    <item name="materialCardViewStyle">@style/AssistantCard</item>
+  </style>
+  <style name="AssistantDark" parent="Theme.Material3.Dark.NoActionBar">
+    <item name="colorPrimary">#A8B5FF</item>
+    <item name="colorOnPrimary">#17234F</item>
+    <item name="colorPrimaryContainer">#29365D</item>
+    <item name="colorOnPrimaryContainer">#DCE2FF</item>
+    <item name="colorSecondary">#A8B5FF</item>
+    <item name="colorOnSecondary">#17234F</item>
+    <item name="colorSecondaryContainer">#29365D</item>
+    <item name="colorOnSecondaryContainer">#DCE2FF</item>
+    <item name="colorTertiary">#F0C775</item>
+    <item name="colorSurface">#10131B</item>
+    <item name="colorSurfaceContainer">#1B2130</item>
+    <item name="colorSurfaceContainerLow">#1B2130</item>
+    <item name="colorSurfaceContainerHigh">#252D40</item>
+    <item name="colorSurfaceVariant">#252D40</item>
+    <item name="colorOnSurface">#EDF0FA</item>
+    <item name="colorOnSurfaceVariant">#A4AEC5</item>
+    <item name="colorOutline">#333D53</item>
+    <item name="android:colorBackground">#10131B</item>
+    <item name="android:windowBackground">#10131B</item>
+    <item name="android:textColorPrimary">#EDF0FA</item>
+    <item name="android:textColorSecondary">#A4AEC5</item>
+    <item name="android:statusBarColor">#10131B</item>
+    <item name="android:navigationBarColor">#10131B</item>
+    <item name="android:windowLightStatusBar">false</item>
+    <item name="android:windowLightNavigationBar">false</item>
+    <item name="materialButtonStyle">@style/AssistantButton</item>
+    <item name="materialCardViewStyle">@style/AssistantCard</item>
+  </style>
+  <style name="AssistantButton" parent="Widget.Material3.Button">
+    <item name="cornerRadius">14dp</item>
+    <item name="android:minHeight">52dp</item>
+    <item name="android:textSize">14sp</item>
+    <item name="android:textAllCaps">false</item>
+  </style>
+  <style name="AssistantCard" parent="Widget.Material3.CardView.Elevated">
+    <item name="cardCornerRadius">20dp</item>
+    <item name="cardElevation">0dp</item>
+    <item name="cardBackgroundColor">?attr/colorSurfaceContainerLow</item>
+    <item name="strokeWidth">0dp</item>
+  </style>
+</resources>
