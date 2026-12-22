@@ -8,5 +8,3 @@ Windows：gradlew.bat clean :app:assembleDebug。
 
 Linux：bash gradlew clean :app:assembleDebug。
 
-产物为 app/build/outputs/apk/debug/app-debug.apk。
-
