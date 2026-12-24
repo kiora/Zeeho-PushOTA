@@ -6,7 +6,6 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
@@ -57,9 +56,33 @@ public final class DashboardTransport {
 
     // Detection probe
 
-    public String probe(String host) throws Exception {
+    public String probe(String host, boolean fe41) throws Exception {
+        return probePorts(host, fe41 ? new int[]{Fe41Update.PORT} : new int[]{10950, 10086});
+    }
+
+    String probeAe7Both(String host) throws Exception {
+        String raw=probePorts(host,new int[]{10086});
+        try {
+            return raw+probeAe7(host);
+        } catch (IOException e) {
+            session.check();
+            return raw+"10950：未确认 FB70（"+describeFailure(e)+"）";
+        }
+    }
+
+    String probeAe7(String host) throws Exception {
+        Socket socket = connector.connect(host, 10950);
+        try {
+            String version = read10950Version(host,socket,new OtaWire(),true);
+            requireAe7Version(version);
+            return "10950：已识别 FB70，未发送固件";
+        } finally {
+            session.release(socket);
+        }
+    }
+
+    private String probePorts(String host, int[] ports) throws Exception {
         StringBuilder out = new StringBuilder();
-        int[] ports = {10086, 10950};
         for (int port : ports) {
             session.check();
             boolean reachable = false;
@@ -172,7 +195,12 @@ public final class DashboardTransport {
             List<OtaWire.Frame> frames = wire.feed(buf, n);
             for (OtaWire.Frame f : frames) {
                 if (wire.previousStep(f.command) && f.payload.length > 0) {
-                    String code = new JSONObject(new String(f.payload, StandardCharsets.UTF_8)).optString("code");
+                    String code;
+                    try {
+                        code = new JSONObject(new String(f.payload, StandardCharsets.UTF_8)).optString("code");
+                    } catch (RuntimeException notJson) {
+                        continue;
+                    }
                     if (!code.isEmpty() && !"1".equals(code)) {
                         String stage = f.command == 0x80000001 ? "START" : "PREPARE";
                         throw new IOException("仪表拒绝 " + stage + "：" + refusalText(code));
@@ -270,9 +298,10 @@ public final class DashboardTransport {
         }
     }
 
-    private long sendBare(Socket socket, File file) throws Exception {
+    private long sendBare(Socket socket, File file, String approvedSha256) throws Exception {
         final long size = file.length();
-        if (size != 128094208L) throw new IOException("裸包长度错误");
+        if (size != PackageVerifier.EXPECT_PACK_SIZE) throw new IOException("裸包长度错误");
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
         final int block = 1024*1024;
         byte[][] buffers = new byte[2][block];
         int index=0;
@@ -288,6 +317,7 @@ public final class DashboardTransport {
                     final byte[] spare=buffers[index^1];
                     reader.queue(()->{readChunk(in,spare,next);return null;});
                 }
+                digest.update(buffers[index],0,n);
                 session.write(socket,buffers[index],n);
                 total+=n;
                 long now=System.nanoTime();
@@ -300,13 +330,16 @@ public final class DashboardTransport {
             }
             if (in.read()!=-1 || file.length()!=size)
                 throw new IOException("固件长度变化，未启动更新");
+            StringBuilder hex = new StringBuilder(64);
+            for (byte b : digest.digest()) hex.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+            if (approvedSha256 == null || !approvedSha256.contentEquals(hex))
+                throw new IOException("发送内容与校验确认的固件不一致，未启动更新");
         }
         return total;
     }
 
-    private long sendFile(Socket socket, File file, boolean framed,
+    private long sendFile(Socket socket, File file,
                           OtaWire wire) throws Exception {
-        if (!framed) return sendBare(socket,file);
         byte[] buf = new byte[0x10000];
         long total = 0;
         long lastProgress = 0;
@@ -366,27 +399,37 @@ public final class DashboardTransport {
 
     // Port 10086: bare GEMINI_PACK.BIN push
 
-    // Return null only for exhausted pre-send TCP connection attempts.
-    // A successful connection is the exact socket used to send; no probe-then-reconnect race.
-    Socket connect10086BeforeSend(String host) throws IOException {
+    // Return null only for exhausted pre-send connection attempts.
+    // Any failure before a single byte is sent (refused, timeout, no
+    // local interface for the target, bind failure) may fall back to
+    // the other channel; once connected, the caller sends on this
+    // exact socket and never falls back, so firmware is never sent
+    // twice. Cancellation is not a connection failure.
+    Socket connectBeforeSend(String host, int port) throws IOException {
         for (int attempt=1; attempt<=3; attempt++) {
             session.check();
             try {
-                return connector.connect(host,10086);
-            } catch (java.net.ConnectException | SocketTimeoutException e) {
+                return connector.connect(host,port);
+            } catch (java.io.InterruptedIOException e) {
+                throw e;
+            } catch (IOException e) {
                 session.check();
-                events.log("10086：第 "+attempt+" 次无法连接（"+describeFailure(e)+"）");
+                events.log(port+"：第 "+attempt+" 次无法连接（"+describeFailure(e)+"）");
                 if (attempt<3) session.pause(500);
             }
         }
         return null;
     }
 
-    String push10086(Socket socket, File file, boolean requestFlash) throws Exception {
+    String push10086(Socket socket, File file, boolean requestFlash,
+                     String approvedSha256) throws Exception {
         try {
             session.check();
-            if (file==null || !file.isFile() || file.length()!=128094208L) {
-                throw new IOException("裸包长度错误");
+            if (file==null || !file.isFile()
+                    || file.length()!=PackageVerifier.EXPECT_PACK_SIZE
+                    || approvedSha256==null
+                    || !approvedSha256.equals(digest(file,"SHA-256",session))) {
+                throw new IOException("固件与校验确认的内容不一致，未发送");
             }
             events.log("10086 已连接；发送长度、文件名、裸包。TCP 不保证服务端"
                     + " recv 边界，保留上游阶段间隔。");
@@ -394,7 +437,7 @@ public final class DashboardTransport {
             session.pause(200);
             raw(socket, "GEMINI_PACK.BIN");
             session.pause(2000);
-            long sent = sendFile(socket, file, false, null);
+            long sent = sendBare(socket, file, approvedSha256);
             if (sent != file.length()) {
                 throw new IOException("发送长度不一致，未启动更新");
             }
@@ -506,17 +549,68 @@ public final class DashboardTransport {
         }
     }
 
-    public String push10950(String host, File file, boolean requestFlash)
+    String pushAe7(String host, File zip, boolean requestFlash) throws Exception {
+        return pushAe7Checked(host,zip,requestFlash,false);
+    }
+
+    // Used only by the local simulator. A non-loopback peer always fails closed.
+    String pushAe7Loopback(String host, File zip) throws Exception {
+        if (!"127.0.0.1".equals(host)) throw new IOException("回环测试只允许本机");
+        return pushAe7Checked(host,zip,true,true);
+    }
+
+    private String pushAe7Checked(String host, File zip, boolean requestFlash, boolean loopbackOnly) throws Exception {
+        // Same structural verification as AE5i: no fixed sample hash.
+        File pack = PackageVerifier.extractInnerPack(zip);
+        try {
+            PackageVerifier.Result result = PackageVerifier.verifyPack(pack, null);
+            if (!result.allOk() || result.profile != PackageVerifier.Profile.AE7_FB70)
+                throw new IOException("AE7 固件校验未通过，未发送");
+            OtaPreparation.verify(zip, PackageVerifier.AE7_PACK_SIZE,
+                    digest(pack, "SHA-256", session), session);
+        } finally {
+            if (pack != null && pack.exists()) pack.delete();
+        }
+        return push10950(host,zip,requestFlash,true,loopbackOnly);
+    }
+
+    static void requireAe7Version(String version) throws IOException {
+        // Same shape as the AE5I check: only the model suffix matters,
+        // any firmware version ending in FB70 is accepted.
+        if (version == null || !version.trim().toUpperCase(java.util.Locale.ROOT).endsWith("FB70"))
+            throw new IOException("未确认仪表为 FB70，未发送固件：" + version);
+    }
+
+    private String read10950Version(String host, Socket socket, OtaWire wire, boolean ae7) throws Exception {
+        JSONObject request = new JSONObject();
+        request.put("versionCode",1);
+        request.put("SP_CONFIG_MODEL_GEMINI_PROJECT_CODE",host);
+        frame(socket,0x10000011,request);
+        JSONObject reply=awaitReply(socket,wire,0x80000011);
+        if (ae7 && !"1".equals(reply.optString("code")))
+            throw new IOException("仪表未确认版本查询，未发送固件");
+        return reply.optString("versionCode");
+    }
+
+    private String push10950(String host, File file, boolean requestFlash, boolean ae7, boolean loopbackOnly)
             throws Exception {
-        // The digest is computed once, before connecting, from the
-        // sealed file that will actually be sent.
-        long expectedSize = file.length();
-        String md5 = digest(file, "MD5", session);
-        if (expectedSize <= 0 || file.length() != expectedSize)
-            throw new IOException("文件大小异常，请重新选择固件");
-        Socket socket = connectForPush(host, 10950);
+        Socket socket = connectForPush(host,10950);
+        return push10950Connected(host,socket,file,requestFlash,ae7,loopbackOnly);
+    }
+
+    String push10950Connected(String host, Socket socket, File file, boolean requestFlash,
+                              boolean ae7, boolean loopbackOnly) throws Exception {
         OtaWire wire = new OtaWire();
         try {
+            // Use the selected session socket; a failed transfer does not restart elsewhere.
+            // AE7 canonical ZIP is validated before the connection is selected.
+            long expectedSize = file.length();
+            String md5 = digest(file, "MD5", session);
+            if (expectedSize <= 0 || file.length() != expectedSize)
+                throw new IOException("文件大小异常，请重新选择固件");
+            if (loopbackOnly && (!socket.getInetAddress().isLoopbackAddress()
+                    || !socket.getLocalAddress().isLoopbackAddress()))
+                throw new IOException("回环测试只允许本机");
             wire.beginPush();
             // Reset (soft gate): clears only the instrument's busy
             // flag for the previous session; the leftover file is
@@ -524,43 +618,44 @@ public final class DashboardTransport {
             // fopen64 "wb" (bench evidence 2026-12-09). No
             // acknowledgement within 2 s is not a failure — and
             // proves nothing either way.
-            frameRaw(socket, 0x10000007, NO_PAYLOAD);
-            boolean resetAcked = false;
-            long resetDeadline = System.nanoTime() + 2_000_000_000L;
-            while (!resetAcked && System.nanoTime() < resetDeadline) {
-                for (OtaWire.Frame f : receive(socket, wire, 200)) {
-                    if (f.command == 0x80000007) {
-                        resetAcked = true;
-                    } else {
-                        logFrame("复位等待期间", f);
+            if (!ae7) {
+                frameRaw(socket, 0x10000007, NO_PAYLOAD);
+                boolean resetAcked = false;
+                long resetDeadline = System.nanoTime() + 2_000_000_000L;
+                while (!resetAcked && System.nanoTime() < resetDeadline) {
+                    for (OtaWire.Frame f : receive(socket, wire, 200)) {
+                        if (f.command == 0x80000007) {
+                            resetAcked = true;
+                        } else {
+                            logFrame("复位等待期间", f);
+                        }
                     }
                 }
+                events.log(resetAcked
+                        ? "仪表已应答复位帧（0x80000007）"
+                        : "已发复位帧，仪表未确认（软门控，继续）");
             }
-            events.log(resetAcked
-                    ? "仪表已应答复位帧（0x80000007）"
-                    : "已发复位帧，仪表未确认（软门控，继续）");
 
-            JSONObject versionReq = new JSONObject();
-            versionReq.put("versionCode", 1);
-            versionReq.put("SP_CONFIG_MODEL_GEMINI_PROJECT_CODE", host);
-            frame(socket, 0x10000011, versionReq);
-            JSONObject versionReply = awaitReply(socket, wire, 0x80000011);
-            String version = versionReply.optString("versionCode");
-            Matcher matcher = Pattern
-                    .compile("([A-Za-z]{2}[0-9][A-Za-z0-9]*)$")
-                    .matcher(version);
-            if (!matcher.find()
-                    || !"AE5I".equalsIgnoreCase(matcher.group(1))) {
-                throw new IOException(
-                        "未确认仪表为 AE5I，拒绝使用当前包结构推送：" + version);
+            String version = read10950Version(host,socket,wire,ae7);
+            if (ae7) {
+                requireAe7Version(version);
+            } else {
+                Matcher matcher = Pattern
+                        .compile("([A-Za-z]{2}[0-9][A-Za-z0-9]*)$")
+                        .matcher(version);
+                if (!matcher.find()
+                        || !"AE5I".equalsIgnoreCase(matcher.group(1))) {
+                    throw new IOException(
+                            "未确认仪表为 AE5I，拒绝使用当前包结构推送：" + version);
+                }
             }
-            events.log("仪表版本：" + version
+            events.log(ae7 ? "已核对仪表版本：" + version : "仪表版本：" + version
                     + "。包内目标版本未自动推断，兼容性须由选包者确认。");
 
             JSONObject start = new JSONObject();
             start.put("fileName", "update.zip");
             start.put("fileSize", expectedSize);
-            start.put("vehicleType", "AE5I");
+            start.put("vehicleType", ae7 ? "FB70" : "AE5I");
             start.put("version", "1.0.1");
             start.put("md5", md5);
             frame(socket, 0x10000001, start);
@@ -589,7 +684,7 @@ public final class DashboardTransport {
             gateStep(socket, wire, 0x80000002, "PREPARE", 8_000L);
 
             events.status("正在发送 ZIP");
-            long sent = sendFile(socket, file, true, wire);
+            long sent = sendFile(socket, file, wire);
             if (sent != expectedSize || file.length() != expectedSize) {
                 throw new IOException("发送长度不匹配，未发结束帧");
             }
@@ -597,7 +692,7 @@ public final class DashboardTransport {
             wire.endSent();
             events.log("已发送结束帧（空载荷），等待仪表应答与校验结果。");
             events.status("传输完成，等待仪表校验");
-            return awaitVerify(socket, wire, requestFlash);
+            return awaitVerify(socket, wire, requestFlash, ae7);
         } finally {
             session.release(socket);
         }
@@ -646,7 +741,7 @@ public final class DashboardTransport {
 
     private static String refusalText(String code) {
         if ("2".equals(code)) {
-            return "车型不符（仪表要求 AE5I）（code 2）";
+            return "车型不符（code 2）";
         }
         if ("3".equals(code)) {
             return "请挂 P 挡（code 3）";
@@ -674,9 +769,14 @@ public final class DashboardTransport {
      * requested and the instrument reports code "1".
      */
     private String awaitVerify(Socket socket, OtaWire wire,
-                               boolean requestFlash) throws Exception {
+                               boolean requestFlash, boolean requireEnd) throws Exception {
         long deadline = System.nanoTime() + 600_000_000_000L;
         long endReplyDeadline = System.nanoTime() + 10_000_000_000L;
+        // Once the instrument reports verify code 1, the END receipt
+        // should already have arrived or follow within seconds. Cap
+        // the extra wait at 30 s instead of the full ten minutes, and
+        // never send the flash ACK without the END receipt.
+        long verifiedEndDeadline = 0;
         long nextHeartbeat = System.nanoTime() + 1_000_000_000L;
         int endState = 0;
         boolean verified = false;
@@ -698,7 +798,6 @@ public final class DashboardTransport {
             List<OtaWire.Frame> frames = receive(socket, wire, 200);
             for (OtaWire.Frame f : frames) {
                 if (f.command == 0x80000003) {
-                    endState = 1;
                     String code = "";
                     if (f.payload.length > 0) {
                         code = new JSONObject(new String(f.payload,
@@ -711,6 +810,9 @@ public final class DashboardTransport {
                     }
                     if (!code.isEmpty() && !"1".equals(code))
                         throw new IOException("仪表拒绝 END：" + refusalText(code));
+                    if (requireEnd && !"1".equals(code))
+                        throw new IOException("仪表未确认收到完整 ZIP");
+                    endState=1;
                     events.log("仪表 end 应答 code=" + code
                             + "，等待校验结果。");
                 } else if (f.command == 0x10000004) {
@@ -744,20 +846,31 @@ public final class DashboardTransport {
                         throw new IOException("仪表校验未通过："
                                 + "电量低于 20%，未启动更新（code 7）");
                     }
-                    verified = false;
+                    // Unknown codes are logged only; they must not
+                    // revoke a verify success already received.
                     events.log("收到未识别的校验结果代码：" + code
                             + "，继续等待。");
                 } else {
                     logFrame("等待校验期间", f);
                 }
             }
-            if (verified && batchComplete(socket, wire)) {
+            if (verified && requireEnd && endState!=1) {
+                if (verifiedEndDeadline == 0) {
+                    verifiedEndDeadline = System.nanoTime() + 30_000_000_000L;
+                    events.log("仪表校验已通过，等待 END 完整收包应答（最多 30 秒）。");
+                } else if (System.nanoTime() >= verifiedEndDeadline) {
+                    throw new IOException("仪表校验通过，但 30 秒内未收到 END "
+                            + "完整收包应答，未发送更新 ACK，未启动更新；"
+                            + "请查看仪表状态后再决定是否重试");
+                }
+            }
+            if (verified && (!requireEnd || endState==1) && batchComplete(socket, wire)) {
                 if (!requestFlash) {
-                    return "仪表校验通过并请求确认；本次未发送更新 "
+                    return "仪表校验通过；本次未发送更新 "
                             + "ACK，未启动更新。";
                 }
                 frameRaw(socket, 0x80000004, NO_PAYLOAD);
-                return "仪表校验通过，已确认更新。"
+                return requireEnd ? Ae7Route.SUBMITTED : "仪表校验通过，已确认更新。"
                         + "更新结果待确认。请勿断电。";
             }
         }

@@ -10,15 +10,15 @@ final class OtaPreparation {
     private OtaPreparation() {}
     interface Sender { String send(File file) throws Exception; }
 
-    static String route(boolean inputZip, File selected, String approvedSha, OtaSession task,
-                        DashboardTransport.Events events, Sender sender) throws Exception {
+    static String canonicalZip(File selected, long expectedSize, String approvedSha, OtaSession task,
+                               DashboardTransport.Events events, Sender sender) throws Exception {
         task.check();
-        if (inputZip) return sender.send(selected);
-        if (!DashboardTransport.isRawPack(selected) || selected.length()!=128094208L)
+        if (!DashboardTransport.isRawPack(selected) || selected.length()!=expectedSize)
             throw new IOException("BIN 格式或长度不正确，未发送");
         File dir=selected.getParentFile();
         long bound=selected.length()+4L*1024*1024;
-        if (dir.getUsableSpace()<bound) throw new IOException("手机存储空间不足，请至少留出 127 MB 后重试");
+        if (dir.getUsableSpace()<bound) throw new IOException("手机存储空间不足，请至少留出 "
+                    + ((bound + 1024*1024 - 1) / (1024*1024)) + " MB 后重试");
         events.status("正在打包 BIN");
         events.log("10950 正在将 BIN 打包为 ZIP");
         File zip=DashboardTransport.wrapBinAsZip(selected,task,events);

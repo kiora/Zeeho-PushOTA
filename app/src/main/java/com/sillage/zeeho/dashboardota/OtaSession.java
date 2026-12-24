@@ -8,6 +8,7 @@ import java.util.concurrent.*;
 /** Per-task cancellation owns sockets, including blocked writes. No static connection state. */
 public final class OtaSession implements AutoCloseable {
     private final Set<Socket> sockets = new HashSet<>();
+    private final Set<Closeable> streams = new HashSet<>();
     private final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1);
     public OtaSession() { timer.setRemoveOnCancelPolicy(true); }
     private volatile boolean cancelled;
@@ -17,6 +18,16 @@ public final class OtaSession implements AutoCloseable {
     }
     public synchronized void track(Socket socket) throws IOException { check(); sockets.add(socket); }
     public synchronized void untrack(Socket socket) { sockets.remove(socket); }
+    /** Register a blocking stream (e.g. cloud file import) for cancel.
+     *  If cancel raced ahead of registration (stream still opening),
+     *  close it here so the blocked read/open cannot outlive cancel. */
+    public void trackCloseable(Closeable stream) throws IOException {
+        synchronized (this) {
+            if (!cancelled) { streams.add(stream); return; }
+        }
+        try { stream.close(); } catch (IOException ignored) {}
+        throw new InterruptedIOException("操作已取消");
+    }
     public Socket connect(String host, int port) throws IOException {
         Socket socket = new Socket();
         track(socket);
@@ -43,9 +54,25 @@ public final class OtaSession implements AutoCloseable {
             catch (InterruptedException e) { Thread.currentThread().interrupt(); check(); }
         }
     }
-    @Override public synchronized void close() {
-        cancelled = true;
-        for (Socket socket : sockets) try { socket.close(); } catch (IOException ignored) {}
-        sockets.clear(); timer.shutdownNow();
+    @Override public void close() {
+        java.util.List<Closeable> toClose;
+        synchronized (this) {
+            cancelled = true;
+            for (Socket socket : sockets) try { socket.close(); } catch (IOException ignored) {}
+            sockets.clear();
+            toClose = new java.util.ArrayList<>(streams);
+            streams.clear();
+        }
+        // Stream close can block (slow cloud provider); never hold the
+        // calling (UI) thread or this lock while closing.
+        if (!toClose.isEmpty()) {
+            Thread closer = new Thread(() -> {
+                for (Closeable stream : toClose)
+                    try { stream.close(); } catch (IOException ignored) {}
+            }, "ota-stream-closer");
+            closer.setDaemon(true);
+            closer.start();
+        }
+        timer.shutdownNow();
     }
 }

@@ -6,8 +6,8 @@ android {
         applicationId 'com.sillage.zeeho.push'
         minSdk 26
         targetSdk 34
-        versionCode 11
-        versionName '1.0.10-r49'
+        versionCode 33
+        versionName '1.0.32-r49'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

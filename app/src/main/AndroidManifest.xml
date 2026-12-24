@@ -11,7 +11,7 @@
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
-    <application android:name="android.app.Application" tools:replace="android:name" android:label="极核助手 OTA" android:icon="@drawable/ic_assistant_v2"
+    <application android:name="android.app.Application" tools:replace="android:name" android:label="极核固件推送" android:icon="@drawable/ic_assistant_v2"
         android:allowBackup="false" android:supportsRtl="true" android:theme="@style/AssistantLight">
         <activity android:name="com.sillage.zeeho.dashboardota.DashboardOtaActivity"
             android:exported="true" android:launchMode="singleTop">

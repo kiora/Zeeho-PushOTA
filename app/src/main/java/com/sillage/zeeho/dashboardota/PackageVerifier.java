@@ -33,11 +33,26 @@ public final class PackageVerifier {
 
     private static final int SQUASHFS_EXPORTABLE = 0x0100;
     private static final int SQUASHFS_NO_XATTRS = 0x0400;
-    private static final int SQUASHFS_UNCOMPRESSED_IDS = 0x1000;
 
     // 按本应用已支持的固件布局校验；分区数或校验点数不符即拒绝。
     private static final int EXPECT_PARTITIONS = 19;
     private static final int EXPECT_MD5_POINTS = 74;
+    static final long AE7_PACK_SIZE = 126369792L;
+    static final long FE41_PACK_SIZE = 121705472L;
+    // AE4/AE7 use the same structural verification as AE5i (in-pack
+    // MD5, script CRC, partition table, script MD5 points, payloads).
+    // No fixed sample hash: a modified pack that stays internally
+    // consistent verifies the same way an AE5i pack does. The profile
+    // is selected by pack size; the send path binds to the SHA-256 of
+    // the exact file the user validated and confirmed.
+
+    enum Profile {
+        EXISTING_AE5I, AE4_MAX_MY25_FE41, AE7_FB70;
+    }
+
+    private static boolean supportedSize(long size) {
+        return size == EXPECT_PACK_SIZE || size == FE41_PACK_SIZE || size == AE7_PACK_SIZE;
+    }
 
     private PackageVerifier() {
     }
@@ -56,6 +71,7 @@ public final class PackageVerifier {
     public static final class Result {
         public String packMd5 = "";
         public long packSize;
+        Profile profile = Profile.EXISTING_AE5I;
         public final List<Check> checks = new ArrayList<>();
 
         public boolean allOk() {
@@ -108,9 +124,9 @@ public final class PackageVerifier {
             if (fileEntries != 1) {
                 throw new IllegalArgumentException("ZIP 只能包含一个文件条目，实际 " + fileEntries + " 个");
             }
-            if (pack.getSize() != EXPECT_PACK_SIZE) {
+            if (!supportedSize(pack.getSize())) {
                 throw new IllegalArgumentException("内层 GEMINI_PACK.BIN 是 " + pack.getSize()
-                        + " 字节，期望 " + EXPECT_PACK_SIZE + "");
+                        + " 字节，不符合已配置的仪表固件长度");
             }
             File out = File.createTempFile("ota_pack_", ".bin");
             InputStream in = zf.getInputStream(pack);
@@ -122,7 +138,7 @@ public final class PackageVerifier {
                 while ((n = in.read(buf)) != -1) {
                     if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("校验已取消");
                     written += n;
-                    if (written > EXPECT_PACK_SIZE) throw new java.io.IOException("ZIP 解压超出长度上限");
+                    if (written > pack.getSize()) throw new java.io.IOException("ZIP 解压超出长度上限");
                     crc.update(buf, 0, n); os.write(buf, 0, n);
                 }
                 if (written != pack.getSize() || crc.getValue() != pack.getCrc()) throw new java.io.IOException("ZIP 长度或 CRC 不匹配");
@@ -144,7 +160,7 @@ public final class PackageVerifier {
     public static Result verifyPack(File pack, Progress progress) throws Exception {
         Result r = new Result();
         r.packSize = pack.length();
-        if (r.packSize != EXPECT_PACK_SIZE) throw new java.io.IOException("GEMINI 整包长度错误：" + r.packSize);
+        if (!supportedSize(r.packSize)) throw new java.io.IOException("GEMINI 整包长度错误：" + r.packSize);
         java.io.RandomAccessFile f = new java.io.RandomAccessFile(pack, "r");
         try {
 
@@ -157,25 +173,30 @@ public final class PackageVerifier {
                         + "」");
             }
             if (progress != null) {
-                progress.onStage("正在检查 MD5 …");
+                progress.onStage("正在检查内层 MD5 …");
+            }
+            if (r.packSize == AE7_PACK_SIZE) {
+                r.profile = Profile.AE7_FB70;
+            } else if (r.packSize == FE41_PACK_SIZE) {
+                r.profile = Profile.AE4_MAX_MY25_FE41;
             }
             r.packMd5 = md5OfRange(f, 0, r.packSize);
 
             if (progress != null) {
-                progress.onStage("正在检查包内校验值");
+                progress.onStage("检查包内校验值");
             }
             Check c1 = new Check("包内校验值");
             String storedSum = ascii(head, MD5SUM_VAL_OFF, 32);
             r.checks.add(c1);
             if (progress != null) {
-                progress.onStage("正在检查包内校验值");
+                progress.onStage("检查包内校验值");
             }
             String wantSum = md5OfRange(f, IMAGE_SKIP, r.packSize - IMAGE_SKIP);
             c1.ok = wantSum.equals(storedSum);
             c1.detail = c1.ok ? "OK " + storedSum : "存 " + storedSum + "  应为 " + wantSum;
 
             if (progress != null) {
-                progress.onStage("正在检查更新脚本");
+                progress.onStage("检查更新脚本");
             }
             Check c2 = new Check("更新脚本 CRC");
             r.checks.add(c2);
@@ -205,7 +226,7 @@ public final class PackageVerifier {
             }
 
             if (progress != null) {
-                progress.onStage("正在检查分区数据");
+                progress.onStage("检查分区数据");
             }
             Check c3 = new Check("分区数据校验");
             r.checks.add(c3);
@@ -228,7 +249,7 @@ public final class PackageVerifier {
             c3.detail = d3.toString();
 
             if (progress != null) {
-                progress.onStage("正在检查脚本校验点");
+                progress.onStage("检查脚本校验点");
             }
             Check c4 = new Check("脚本校验点");
             r.checks.add(c4);
@@ -237,8 +258,14 @@ public final class PackageVerifier {
                 c4.detail = "找不到更新脚本";
             } else {
                 ScriptResult t4 = checkScriptMd5s(f, script[1], script[2]);
-                boolean c4count = t4.total == EXPECT_MD5_POINTS;
-                c4.ok = t4.bad == 0 && t4.oob == 0 && c4count;
+                boolean fe41 = r.profile == Profile.AE4_MAX_MY25_FE41;
+                boolean ae7 = r.profile == Profile.AE7_FB70;
+                int expectedPoints = ae7 ? 73 : fe41 ? 71 : EXPECT_MD5_POINTS;
+                boolean c4count = t4.total == expectedPoints;
+                // The stock FE41 script's last loads are FLASH_DRIVER and GD32_APP
+                // before update_mcu. The first matches the parser's fatload pattern,
+                // the second uses isp_ram_addr2. Both still pass partition checks.
+                c4.ok = t4.bad == 0 && t4.oob == 0 && c4count && (!fe41 || t4.fatloads == 72) && (!ae7 || t4.fatloads == 74);
                 StringBuilder d4 = new StringBuilder();
                 d4.append(t4.bad == 0 ? "已识别 " + t4.total + " 项，校验值匹配"
                         : t4.bad + " / " + t4.total + " 项不符");
@@ -246,11 +273,13 @@ public final class PackageVerifier {
                     d4.append("；").append(t4.oob).append(" 项区间越界");
                 }
                 if (!c4count) {
-                    d4.append("；预期校验点数 ").append(EXPECT_MD5_POINTS)
+                    d4.append("；预期校验点数 ").append(expectedPoints)
                             .append("，实际 ").append(t4.total)
                             .append(" —— 脚本结构可能已变，配对关系需重新分析");
                 }
-                if (t4.fatloads > t4.total) {
+                if (fe41 || ae7) {
+                    d4.append("；脚本读取项 ").append(t4.fatloads).append(ae7 ? " / 74" : " / 72");
+                } else if (t4.fatloads > t4.total) {
                     d4.append("；fatload ").append(t4.fatloads)
                             .append(" 个但只配对到 ").append(t4.total).append(" 个校验点");
                 }
@@ -270,7 +299,7 @@ public final class PackageVerifier {
     private static void checkPayloads(Result r, java.io.RandomAccessFile f, Progress progress) {
 
         if (progress != null) {
-            progress.onStage("正在检查系统分区和 MCU 固件");
+            progress.onStage("检查系统分区和 MCU 固件");
         }
         Check c5 = new Check("SPAPP 超级块");
         r.checks.add(c5);

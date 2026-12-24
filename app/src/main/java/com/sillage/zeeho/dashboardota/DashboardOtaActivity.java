@@ -18,6 +18,11 @@ public final class DashboardOtaActivity extends AssistantUi {
     private DashboardOtaService service;
     private boolean bound, started;
     private Uri pendingImport;
+    private VehicleModel pendingModel=VehicleModel.NONE;
+    private VehicleModel model=VehicleModel.NONE;
+    private VehicleModel pickerModel=VehicleModel.NONE;
+    private MaterialButton modelPicker;
+    private TextView modelHint;
     private CarP2p p2p;
     private P2pAccess access;
     private TextView packageInfo, status, network, progress, logs;
@@ -36,15 +41,19 @@ public final class DashboardOtaActivity extends AssistantUi {
         super.onActivityResult(code,result,data);
         if(result!=RESULT_OK || data==null || data.getData()==null)return;
         Uri uri=data.getData();
-        if(code==PICK){if(service==null)pendingImport=uri;else run(DashboardOtaService.IMPORT,uri);}
+        if(code==PICK && pickerModel==model && model!=VehicleModel.NONE){
+            if(service==null){pendingImport=uri;pendingModel=model;}
+            else run(DashboardOtaService.IMPORT,uri);
+        }
     }
     private void choose(){
+        pickerModel=model;
         Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
         try{startActivityForResult(i,PICK);}
         catch(ActivityNotFoundException ex){message("未找到文件管理器");}
     }
     private final ServiceConnection connection=new ServiceConnection(){
-        public void onServiceConnected(ComponentName name,IBinder binder){service=((DashboardOtaService.LocalBinder)binder).service();render();if(pendingImport!=null){Uri uri=pendingImport;pendingImport=null;run(DashboardOtaService.IMPORT,uri);}}
+        public void onServiceConnected(ComponentName name,IBinder binder){service=((DashboardOtaService.LocalBinder)binder).service();render();if(pendingImport!=null){Uri uri=pendingImport;pendingImport=null;if(pendingModel==model)run(DashboardOtaService.IMPORT,uri);pendingModel=VehicleModel.NONE;}}
         public void onServiceDisconnected(ComponentName name){service=null;}
     };
     @Override protected void onCreate(Bundle state){
@@ -52,11 +61,20 @@ public final class DashboardOtaActivity extends AssistantUi {
         inline=getResources().getConfiguration().screenWidthDp>=350 &&
                 getResources().getConfiguration().fontScale<=1.2f;
         header("仪表更新","选择固件并校验，确认后再发送");
-        LinearLayout box=card("固件",null);
+        model=state==null?VehicleModel.NONE:VehicleModel.from(state.getString("model"));
+        pickerModel=state==null?VehicleModel.NONE:VehicleModel.from(state.getString("pickerModel"));
+        LinearLayout box=card("车型",null);
+        modelPicker=addButton(box,model.label,this::chooseModel);
+        modelPicker.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        modelPicker.setContentDescription("车型："+model.label);
+        modelPicker.setCompoundDrawablesRelativeWithIntrinsicBounds(0,0,android.R.drawable.arrow_down_float,0);
+        modelHint=addText(box,"");
+        box=card("固件",null);
         LinearLayout row=pair(box);
         pick=addButton(row,"选择文件",()->choose());
-        recheck=addButton(row,"重新预检",()->run(DashboardOtaService.IMPORT,null));
-        packageInfo=addText(box,"请选择 BIN 或 ZIP 固件");
+        recheck=addButton(row,"重新校验",()->run(DashboardOtaService.IMPORT,null));
+        packageInfo=addText(box,"");
+        packageInfo.setVisibility(View.GONE);
         packageInfo.setTextIsSelectable(true);
         validation=addText(box,"");validation.setVisibility(View.GONE);
         more=addButton(box,"查看校验详情",()->toggle(detail,more,"校验详情"));
@@ -70,7 +88,7 @@ public final class DashboardOtaActivity extends AssistantUi {
         peers=column();box.addView(peers,new LinearLayout.LayoutParams(-1,-2));
         disconnect=addButton(box,"断开 Wi-Fi Direct",()->{if(p2p!=null)p2p.disconnect();});
         disconnect.setVisibility(View.GONE);
-        host=new EditText(this);host.setSingleLine(true);host.setTextColor(colors.ink);
+        host=new EditText(this);host.setSingleLine(true);host.setGravity(Gravity.CENTER);host.setTextColor(colors.ink);
         host.setInputType(android.text.InputType.TYPE_CLASS_PHONE);
         host.setText(getSharedPreferences("ota29",0).getString("host",HostGuard.DEFAULT_HOST));
         host.setContentDescription("仪表 IP 地址");host.setTextSize(16);
@@ -122,10 +140,7 @@ public final class DashboardOtaActivity extends AssistantUi {
         t.setLineSpacing(dp(3),1f);parent.addView(t,new LinearLayout.LayoutParams(-1,-2));return t;
     }
     private static void show(TextView t,String value){if(!android.text.TextUtils.equals(t.getText(),value))t.setText(value);}
-    private static String route(boolean zip){
-        return zip ? "ZIP 已校验，将通过 10950 发送"
-                : "优先通过 10086 发送 BIN；仅当发送前连接不上 10086，才自动打包为 update.zip，经 10950 发送。";
-    }
+
     private String address(){
         String h=NetworkAddress.requirePrivateIpv4(host.getText().toString());
         return h;
@@ -149,7 +164,36 @@ public final class DashboardOtaActivity extends AssistantUi {
             }
         });return true;}catch(RuntimeException e){network.setText("Wi-Fi Direct 不可用："+e.getMessage());return false;}
     }
+    private void chooseModel(){
+        if(service!=null && service.snapshot().busy)return;
+        PopupMenu popup=new PopupMenu(this,modelPicker);
+        popup.getMenu().add(0,1,0,VehicleModel.AE5I.label);
+        popup.getMenu().add(0,2,1,VehicleModel.AE4_MAX_MY25.label);
+        popup.getMenu().add(0,3,2,VehicleModel.AE7_FB70.label);
+        popup.setOnMenuItemClickListener(item->{
+            if(service!=null && service.snapshot().busy)return false;
+            VehicleModel next=switch(item.getItemId()) {
+                case 1 -> VehicleModel.AE5I;
+                case 2 -> VehicleModel.AE4_MAX_MY25;
+                case 3 -> VehicleModel.AE7_FB70;
+                default -> VehicleModel.NONE;
+            };
+            if(next==VehicleModel.NONE)return false;
+            if (model!=next && service!=null) service.invalidateModelApproval();
+            model=next;
+            modelPicker.setText(model.label);
+            modelPicker.setContentDescription("车型："+model.label);
+            render();
+            return true;
+        });
+        popup.show();
+    }
+    @Override protected void onSaveInstanceState(Bundle out){
+        out.putString("model",model.name());out.putString("pickerModel",pickerModel.name());
+        super.onSaveInstanceState(out);
+    }
     private void run(String action,Uri uri){
+        if(model==VehicleModel.NONE){message("请先选择车型");return;}
         if(service==null){message("正在准备，请稍后重试");return;}
         if(service.snapshot().busy){message("请等待当前任务结束");return;}
         String address="";
@@ -157,42 +201,81 @@ public final class DashboardOtaActivity extends AssistantUi {
             try{address=address();}catch(IllegalArgumentException e){message(e.getMessage());return;}
             getSharedPreferences("ota29",0).edit().putString("host",address).apply();
         }
-        try{DashboardOtaService.command(this,action,address,false,uri,null);}
+        try{DashboardOtaService.command(this,action,address,false,uri,null,model);}
         catch(RuntimeException e){message("任务启动失败："+e.getMessage());}
     }
     private void confirmPush(){
         if(service==null)return;
         DashboardOtaService.Snapshot s=service.snapshot();
-        if(!s.verified){message("请先选择固件并完成预检");return;}
+        if(!s.verified || s.checkedModel!=model){message("请先选择固件并完成校验");return;}
+        VehicleModel capturedModel=model;
         if(s.busy)return;
         String address;try{address=address();}catch(IllegalArgumentException e){message(e.getMessage());return;}
         final String capturedHost=address;
-        new android.app.AlertDialog.Builder(this).setTitle("确认仪表更新")
-                .setMessage(address+"\n"+route(s.isZip)+"\n\n"+s.info+
-                    "\n\n确认后将发送固件并启动仪表更新。请确认车型匹配、车辆已停车且供电稳定，更新期间请勿断电。")
-                .setNegativeButton("取消",null).setPositiveButton("确认更新",(d,w)->{
-                    if(service==null||service.snapshot().busy)return;
+        final boolean ae7=capturedModel==VehicleModel.AE7_FB70;
+        final boolean confirmRaw=ae7 || capturedModel==VehicleModel.AE4_MAX_MY25;
+        android.widget.CheckBox targetCheck=new android.widget.CheckBox(this);
+        targetCheck.setText("已核对 "+(ae7?"FB70":"FE41")+" 铭牌，且直连该仪表的维护网络");
+        targetCheck.setTextColor(colors.ink);
+        android.widget.CheckBox sendOnly=new android.widget.CheckBox(this);
+        sendOnly.setText("仅发送固件，不启动更新");
+        sendOnly.setTextColor(colors.ink);
+        LinearLayout inset=column();
+        inset.setPadding(dp(20),0,dp(20),0);
+        if(confirmRaw) inset.addView(targetCheck);
+        inset.addView(sendOnly);
+        android.app.AlertDialog.Builder dialog=new android.app.AlertDialog.Builder(this).setTitle("确认仪表更新")
+                .setMessage(address+"\n"+capturedModel.label+"\n"+
+                    (capturedModel==VehicleModel.AE4_MAX_MY25?"仅使用 10086": "优先 10950，连接不上时改用 10086")+
+                    "\n\n"+s.info+(ae7?"\n\n请停车并保持供电，更新期间请勿断电。":
+                    "\n\n确认后将发送固件并启动仪表更新。请确认车型匹配、车辆已停车且供电稳定，更新期间请勿断电。"));
+        dialog.setView(inset);
+        android.app.AlertDialog shown=dialog.setNegativeButton("取消",null).setPositiveButton("确认更新",(d,w)->{
+                    if(confirmRaw && !targetCheck.isChecked())return;
+                    if(service==null||service.snapshot().busy||model!=capturedModel)return;
+                    if(confirmRaw){
+                        try{if(!capturedHost.equals(address())){message("仪表地址已变化，请重新确认");return;}}
+                        catch(IllegalArgumentException e){message(e.getMessage());return;}
+                    }
                     getSharedPreferences("ota29",0).edit().putString("host",capturedHost).apply();
-                    try{DashboardOtaService.command(this,DashboardOtaService.PUSH,capturedHost,true,null,s.sha);}
+                    try{DashboardOtaService.command(this,DashboardOtaService.PUSH,capturedHost,!sendOnly.isChecked(),null,s.sha,capturedModel,confirmRaw && targetCheck.isChecked());}
                     catch(RuntimeException e){message("任务启动失败："+e.getMessage());}
                 }).show();
+        if(confirmRaw){
+            shown.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+            targetCheck.setOnCheckedChangeListener((box,checked)->
+                    shown.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setEnabled(checked));
+        }
     }
     public void clearHistory() {
         if (service==null) { message("正在准备，请稍后重试"); return; }
         if (service.snapshot().busy) { message("任务执行中，暂不能清除历史记录"); return; }
-        if (service.clearHistory()) { render(); message("历史记录已清除"); }
-        else message("清除失败，请稍后重试");
+        service.clearHistory(cleared -> {
+            if (cleared) { render(); message("历史记录已清除"); }
+            else message("清除失败，请稍后重试");
+        });
     }
     private void render(){
         if(logs==null)return;
         DashboardOtaService.Snapshot s=service==null?null:service.snapshot();
-        boolean busy=s!=null&&s.busy, ready=s!=null&&!busy, verified=s!=null&&s.verified;
+        boolean busy=s!=null&&s.busy, ready=s!=null&&!busy&&model!=VehicleModel.NONE;
+        boolean verified=s!=null&&s.verified&&s.checkedModel==model;
+        modelPicker.setEnabled(!busy);
+        boolean fe41=model==VehicleModel.AE4_MAX_MY25;
+        show(modelHint,model==VehicleModel.NONE?"请先选择车型":fe41
+                ?"驻车、非 READY 时，先按住右摇杆中键，再按下左摇杆中键，等仪表显示 OTA Update... 后连接车辆WIFI进行更新"
+                :model==VehicleModel.AE7_FB70
+                ?"1. 驻车、非 READY 时，连接车辆WIFI后直接进行更新 或 2. 驻车、非 READY 时，先按住右摇杆中键，再按下左摇杆中键，等仪表显示 OTA Update... 后连接车辆WIFI进行更新"
+                :"1. 驻车、非 READY 时，连接车辆WIFI后直接进行更新 或 2. 先按住下，再按住SET，保持不松重启车机直至仪表显示 OTA Update... 后连接车辆WIFI进行更新");
         for(View v:new View[]{pick,recheck,probe,wlan,scan,disconnect,host,clearHistoryButton})v.setEnabled(ready);
         for(int i=0;i<peers.getChildCount();i++)peers.getChildAt(i).setEnabled(ready);
         push.setEnabled(ready&&verified);push.setAlpha(push.isEnabled()?1f:0.45f);
         cancel.setVisibility(busy?View.VISIBLE:View.GONE);
         if(s==null)return;
-        show(packageInfo,s.info);show(status,s.status);
+        boolean showPackage=verified||busy||(model!=VehicleModel.NONE && s.info.contains("\n"));
+        packageInfo.setVisibility(showPackage?View.VISIBLE:View.GONE);
+        if(showPackage)show(packageInfo,s.info);
+        show(status,model==VehicleModel.NONE&&!busy?"等待选择车型":s.status);
         boolean checkMessage=!verified && !s.status.startsWith("上次任务") &&
                 (s.status.startsWith("正在") || s.status.startsWith("导入") || s.status.startsWith("任务未完成") || s.status.startsWith("任务已取消"));
         validation.setVisibility(checkMessage?View.VISIBLE:View.GONE);
